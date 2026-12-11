@@ -1,0 +1,25 @@
+# State and alert history files created at runtime
+*.state
+.*.state
+.nginx_analyzer*
+*.alerts
+.*.alerts
+
+# Generated reports and remediation outputs
+report*.txt
+*.report
+blocklist*.conf
+*.bak
+
+# Local allowlists (keep allowlist.example.txt tracked)
+allowlist.txt
+
+# OS and editor artifacts
+.DS_Store
+*.tmp
+*.swp
+*~
+
+# Python artifacts
+__pycache__/
+*.py[cod]

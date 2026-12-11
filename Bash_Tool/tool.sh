@@ -7,23 +7,85 @@
 #   - top IPs, requested paths, status codes and user agents
 #   - traffic per hour
 #   - security findings (scanners, attack patterns, brute-force-like errors)
+#   - Phase 2: incremental state tracking (--since-last-run), IP allowlist (--allowlist),
+#              deduplicated webhook alerting (--webhook, --cooldown, --alert-dry-run),
+#              safe idempotent remediation (--remediate nginx|ufw, --remediate-out, --apply)
 #
 # Combined log line example:
 #   203.0.113.5 - - [01/Dec/2026:10:01:01 +0000] "GET /index.html HTTP/1.1" 200 1234 "-" "Mozilla/5.0"
 # =============================================================================
 
-VERSION="1.0"
+set -euo pipefail
+
+VERSION="2.0"
+
+# Resolve script directory so lib/ modules load regardless of caller's CWD
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR="$SCRIPT_DIR/lib"
 
 # ---------- Default settings ----------
 DEFAULT_LOG="/var/log/nginx/access.log"
-LOG_FILE=""        # log file to analyze
-TOP_N=5            # how many entries to show in each "top" list
-THRESHOLD=5        # client errors (4xx) from one IP before it is flagged
-OUTPUT_FILE=""     # optional file to save the report to
+DEFAULT_STATE_FILE=".nginx_analyzer.state"
+DEFAULT_ALERT_HISTORY=".nginx_analyzer.alerts"
+DEFAULT_COOLDOWN=3600
+LOG_FILE=""              # log file to analyze
+TOP_N=5                  # how many entries to show in each "top" list
+THRESHOLD=5              # client errors (4xx) from one IP before it is flagged
+OUTPUT_FILE=""           # optional file to save the report to
+SINCE_LAST_RUN=0         # 1 to analyze only new lines since previous run
+STATE_FILE="$DEFAULT_STATE_FILE"
+ALLOWLIST_FILE=""        # optional file of trusted IPs excluded from alerts/blocking
+WEBHOOK_URL=""           # optional Discord/Slack webhook URL
+ALERT_COOLDOWN="$DEFAULT_COOLDOWN"
+ALERT_DRY_RUN=0          # 1 to print JSON payloads without making network calls
+ALERT_HISTORY_FILE="$DEFAULT_ALERT_HISTORY"
+REMEDIATE_MODE=""        # optional: "nginx" or "ufw"
+REMEDIATE_OUT=""         # optional: output file for idempotent block rules
+REMEDIATE_APPLY=0        # 1 to apply live Nginx/UFW changes (requires root)
+
+# Runtime state initialized upfront for `set -u` safety
+SLICE_LOG=""
+VALID_LOG=""
+TOTAL_LINES=0
+VALID_LINES=0
+CURRENT_INODE=""
+CURRENT_LINES=0
+SAVED_INODE=""
+SAVED_LAST_LINE=""
+START_LINE=1
+NEW_LINE_COUNT=0
+PROCESSED_END_LINE=0
+STATE_NOTE=""
 
 # Patterns used by the security checks (case-insensitive, extended regex)
 ATTACK_PATTERN='(\.\./|%2e%2e|/etc/passwd|/etc/shadow|wp-login|wp-admin|xmlrpc\.php|\.env|\.git/|phpmyadmin|union[+ ]+select|union%20select|%27|<script|cmd\.exe|/bin/(ba)?sh)'
 SCANNER_PATTERN='(sqlmap|nikto|nmap|masscan|gobuster|dirbuster|wpscan|hydra|zgrab)'
+
+# ---------- Error and cleanup helpers ----------
+die() {
+    echo "[ERROR] $1" >&2
+    echo "Use -h for help." >&2
+    exit 1
+}
+
+cleanup() {
+    if [[ -n "${SLICE_LOG:-}" ]]; then
+        rm -f "$SLICE_LOG"
+    fi
+    if [[ -n "${VALID_LOG:-}" ]]; then
+        rm -f "$VALID_LOG"
+    fi
+}
+trap cleanup EXIT
+
+# ---------- Load modular libraries ----------
+for lib in report.sh state.sh alert.sh remediate.sh; do
+    if [[ ! -r "$LIB_DIR/$lib" ]]; then
+        die "Missing required library: $LIB_DIR/$lib"
+    fi
+    # shellcheck source=/dev/null
+    source "$LIB_DIR/$lib"
+done
 
 # ---------- Help / usage ----------
 usage() {
@@ -32,209 +94,270 @@ Nginx Log Analyzer v$VERSION
 
 USAGE:
     $0 [-f <logfile>] [-n <top>] [-t <threshold>] [-o <report.txt>]
+       [--since-last-run] [--state-file <path>] [--allowlist <file>]
+       [--webhook <url>] [--cooldown <sec>] [--alert-dry-run] [--alert-history <path>]
+       [--remediate <nginx|ufw>] [--remediate-out <file>] [--apply]
 
 OPTIONS:
-    -f  Nginx access log to analyze (default: $DEFAULT_LOG)
-    -n  Number of entries in each top list (default: $TOP_N)
-    -t  4xx errors from one IP before it is flagged (default: $THRESHOLD)
-    -o  Also save the report to this file
-    -h  Show this help message
+    -f <file>               Nginx access log to analyze (default: $DEFAULT_LOG)
+    -n <num>                Number of entries in each top list (default: $TOP_N)
+    -t <num>                4xx errors from one IP before it is flagged (default: $THRESHOLD)
+    -o <file>               Also save the report to this file
+    -h, --help              Show this help message
+
+  Phase 2 Automation Options:
+    --since-last-run        Analyze only new log lines since the last run (tracks inode + line offset)
+    --state-file <path>     Path to incremental state file (default: $DEFAULT_STATE_FILE)
+    --allowlist <file>      Trusted IP allowlist file (skipped before alerts or remediation)
+    --webhook <url>         Send JSON alerts for flagged IPs to a Discord/Slack webhook URL
+    --cooldown <sec>        Minimum seconds before re-alerting the same IP (default: $DEFAULT_COOLDOWN)
+    --alert-dry-run         Print webhook JSON payloads to stdout without making network calls
+    --alert-history <path>  Path to alert cooldown history file (default: $DEFAULT_ALERT_HISTORY)
+    --remediate <mode>      Generate idempotent block rules: 'nginx' or 'ufw' (dry-run by default)
+    --remediate-out <file>  Write/update idempotent block rules to this file (no duplicates)
+    --apply                 Apply remediation live (requires root; validates Nginx via 'nginx -t')
 
 EXAMPLES:
     $0 -f sample_access.log
     $0 -f /var/log/nginx/access.log -n 10 -t 3 -o report.txt
+    $0 -f sample_access.log --since-last-run
+    $0 -f sample_access.log --allowlist allowlist.example.txt --alert-dry-run
+    $0 -f sample_access.log --remediate nginx --remediate-out /tmp/blocklist.conf
     sudo $0                      # uses the default log path
 USAGE
 }
 
-# ---------- Error helper ----------
-die() {
-    echo "[ERROR] $1" >&2
-    echo "Use -h for help." >&2
-    exit 1
+# ---------- Parse command-line options ----------
+# Manual parser supports both Phase 1 short flags (-f, -n, -t, -o, -h) and
+# Phase 2 GNU-style long options (--flag value or --flag=value) in any order.
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option -f requires a value."
+                LOG_FILE="$2"; shift 2 ;;
+            -f*)
+                LOG_FILE="${1#-f}"; shift ;;
+            -n)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option -n requires a value."
+                TOP_N="$2"; shift 2 ;;
+            -n*)
+                TOP_N="${1#-n}"; shift ;;
+            -t)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option -t requires a value."
+                THRESHOLD="$2"; shift 2 ;;
+            -t*)
+                THRESHOLD="${1#-t}"; shift ;;
+            -o)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option -o requires a value."
+                OUTPUT_FILE="$2"; shift 2 ;;
+            -o*)
+                OUTPUT_FILE="${1#-o}"; shift ;;
+            -h|--help)
+                usage; exit 0 ;;
+            --since-last-run)
+                SINCE_LAST_RUN=1; shift ;;
+            --state-file)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --state-file requires a value."
+                STATE_FILE="$2"; shift 2 ;;
+            --state-file=*)
+                STATE_FILE="${1#--state-file=}"
+                [[ -n "$STATE_FILE" ]] || die "Option --state-file requires a value."
+                shift ;;
+            --allowlist)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --allowlist requires a value."
+                ALLOWLIST_FILE="$2"; shift 2 ;;
+            --allowlist=*)
+                ALLOWLIST_FILE="${1#--allowlist=}"
+                [[ -n "$ALLOWLIST_FILE" ]] || die "Option --allowlist requires a value."
+                shift ;;
+            --webhook)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --webhook requires a value."
+                WEBHOOK_URL="$2"; shift 2 ;;
+            --webhook=*)
+                WEBHOOK_URL="${1#--webhook=}"
+                [[ -n "$WEBHOOK_URL" ]] || die "Option --webhook requires a value."
+                shift ;;
+            --cooldown)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --cooldown requires a value."
+                ALERT_COOLDOWN="$2"; shift 2 ;;
+            --cooldown=*)
+                ALERT_COOLDOWN="${1#--cooldown=}"
+                [[ -n "$ALERT_COOLDOWN" ]] || die "Option --cooldown requires a value."
+                shift ;;
+            --alert-dry-run)
+                ALERT_DRY_RUN=1; shift ;;
+            --alert-history)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --alert-history requires a value."
+                ALERT_HISTORY_FILE="$2"; shift 2 ;;
+            --alert-history=*)
+                ALERT_HISTORY_FILE="${1#--alert-history=}"
+                [[ -n "$ALERT_HISTORY_FILE" ]] || die "Option --alert-history requires a value."
+                shift ;;
+            --remediate)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --remediate requires a value."
+                REMEDIATE_MODE="$2"; shift 2 ;;
+            --remediate=*)
+                REMEDIATE_MODE="${1#--remediate=}"
+                [[ -n "$REMEDIATE_MODE" ]] || die "Option --remediate requires a value."
+                shift ;;
+            --remediate-out)
+                [[ $# -ge 2 && -n "$2" ]] || die "Option --remediate-out requires a value."
+                REMEDIATE_OUT="$2"; shift 2 ;;
+            --remediate-out=*)
+                REMEDIATE_OUT="${1#--remediate-out=}"
+                [[ -n "$REMEDIATE_OUT" ]] || die "Option --remediate-out requires a value."
+                shift ;;
+            --apply)
+                REMEDIATE_APPLY=1; shift ;;
+            --)
+                shift
+                if [[ $# -gt 0 ]]; then
+                    die "Unexpected argument: $1"
+                fi ;;
+            -*)
+                die "Unknown option: $1" ;;
+            *)
+                die "Unexpected argument: $1" ;;
+        esac
+    done
 }
 
-# ---------- Parse command-line options ----------
-while getopts ":f:n:t:o:h" opt; do
-    case "$opt" in
-        f) LOG_FILE="$OPTARG" ;;
-        n) TOP_N="$OPTARG" ;;
-        t) THRESHOLD="$OPTARG" ;;
-        o) OUTPUT_FILE="$OPTARG" ;;
-        h) usage; exit 0 ;;
-        :) die "Option -$OPTARG requires a value." ;;
-        \?) die "Unknown option: -$OPTARG" ;;
-    esac
-done
-
 # ---------- Validate input ----------
-[ -z "$LOG_FILE" ] && LOG_FILE="$DEFAULT_LOG"
-[ ! -e "$LOG_FILE" ] && die "File not found: $LOG_FILE"
-[ ! -f "$LOG_FILE" ] && die "Not a regular file: $LOG_FILE"
-[ ! -r "$LOG_FILE" ] && die "Cannot read $LOG_FILE (try running with sudo)."
-[ ! -s "$LOG_FILE" ] && die "Log file is empty: $LOG_FILE"
-[[ "$TOP_N" =~ ^[1-9][0-9]*$ ]]     || die "-n must be a positive whole number."
-[[ "$THRESHOLD" =~ ^[1-9][0-9]*$ ]] || die "-t must be a positive whole number."
+validate_inputs() {
+    if [[ -z "$LOG_FILE" ]]; then
+        LOG_FILE="$DEFAULT_LOG"
+    fi
+    if [[ ! -e "$LOG_FILE" ]]; then
+        die "File not found: $LOG_FILE"
+    fi
+    if [[ ! -f "$LOG_FILE" ]]; then
+        die "Not a regular file: $LOG_FILE"
+    fi
+    if [[ ! -r "$LOG_FILE" ]]; then
+        die "Cannot read $LOG_FILE (try running with sudo)."
+    fi
+    # In Phase 1 mode, an empty log is an error; in incremental mode, an empty
+    # freshly-rotated log is handled gracefully by state_plan_incremental.
+    if [[ "$SINCE_LAST_RUN" -eq 0 && ! -s "$LOG_FILE" ]]; then
+        die "Log file is empty: $LOG_FILE"
+    fi
+    if [[ ! "$TOP_N" =~ ^[1-9][0-9]*$ ]]; then
+        die "-n must be a positive whole number."
+    fi
+    if [[ ! "$THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+        die "-t must be a positive whole number."
+    fi
+    if [[ -n "$ALLOWLIST_FILE" ]]; then
+        if [[ ! -e "$ALLOWLIST_FILE" ]]; then
+            die "Allowlist file not found: $ALLOWLIST_FILE"
+        fi
+        if [[ ! -f "$ALLOWLIST_FILE" ]]; then
+            die "Allowlist path is not a regular file: $ALLOWLIST_FILE"
+        fi
+        if [[ ! -r "$ALLOWLIST_FILE" ]]; then
+            die "Cannot read allowlist file: $ALLOWLIST_FILE"
+        fi
+    fi
+    if [[ -n "$WEBHOOK_URL" && ! "$WEBHOOK_URL" =~ ^https?:// ]]; then
+        die "--webhook URL must start with http:// or https://"
+    fi
+    if [[ ! "$ALERT_COOLDOWN" =~ ^[0-9]+$ ]]; then
+        die "--cooldown must be a non-negative whole number of seconds."
+    fi
+    if [[ -n "$REMEDIATE_MODE" && "$REMEDIATE_MODE" != "nginx" && "$REMEDIATE_MODE" != "ufw" ]]; then
+        die "Invalid --remediate mode: '$REMEDIATE_MODE' (expected 'nginx' or 'ufw')."
+    fi
+    if [[ -n "$REMEDIATE_OUT" && -z "$REMEDIATE_MODE" ]]; then
+        die "--remediate-out requires --remediate <nginx|ufw>."
+    fi
+    if [[ "$REMEDIATE_APPLY" -eq 1 && -z "$REMEDIATE_MODE" ]]; then
+        die "--apply requires --remediate <nginx|ufw>."
+    fi
+    if [[ "$REMEDIATE_APPLY" -eq 1 && "${EUID:-$(id -u)}" -ne 0 ]]; then
+        die "--apply requires root privileges (run with sudo)."
+    fi
+}
 
 # ---------- Prepare a cleaned copy of the log ----------
 # Keep only lines that look like real log entries (a quoted request followed by
 # a 3-digit status code). Corrupted lines are counted and skipped.
-VALID_LOG=$(mktemp) || die "Could not create a temporary file."
-trap 'rm -f "$VALID_LOG"' EXIT      # always clean up the temp file
+prepare_valid_log() {
+    local source_file="$LOG_FILE"
 
-awk -F'"' 'NF >= 3 { split($3, s, " "); if (s[1] ~ /^[0-9][0-9][0-9]$/) print }' \
-    "$LOG_FILE" > "$VALID_LOG"
-
-TOTAL_LINES=$(wc -l < "$LOG_FILE")
-VALID_LINES=$(wc -l < "$VALID_LOG")
-[ "$VALID_LINES" -eq 0 ] && die "No valid Nginx log entries found in $LOG_FILE."
-
-# ---------- Helper functions ----------
-
-# Print a section heading
-section() { echo; echo "=== $1 ==="; }
-
-# Read values on stdin; print the TOP_N most common as "  count  value"
-rank() {
-    sort | uniq -c | sort -rn | head -n "$TOP_N" \
-        | awk '{c=$1; $1=""; sub(/^ /, ""); printf "  %6d  %s\n", c, $0}'
-}
-
-# Field extractors (each reads the cleaned log and prints one value per line)
-get_ips()      { awk '{print $1}' "$VALID_LOG"; }
-get_paths()    { awk -F'"' '{split($2, r, " "); print r[2]}' "$VALID_LOG"; }
-get_methods()  { awk -F'"' '{split($2, r, " "); print r[1]}' "$VALID_LOG"; }
-get_status()   { awk -F'"' '{split($3, s, " "); print s[1]}' "$VALID_LOG"; }
-get_agents()   { awk -F'"' '$6 != "" {print $6}' "$VALID_LOG"; }
-
-# ---------- Report sections ----------
-
-report_summary() {
-    local unique_ips first last mb
-    unique_ips=$(get_ips | sort -u | wc -l)
-    first=$(head -n 1 "$VALID_LOG" | awk '{print substr($4, 2) " " substr($5, 1, length($5) - 1)}')
-    last=$(tail -n 1 "$VALID_LOG"  | awk '{print substr($4, 2) " " substr($5, 1, length($5) - 1)}')
-    # Sum the bytes-sent column and convert to MB
-    mb=$(awk -F'"' '{split($3, s, " "); if (s[2] ~ /^[0-9]+$/) sum += s[2]} END {printf "%.2f", sum / 1048576}' "$VALID_LOG")
-
-    section "SUMMARY"
-    printf "  %-22s %s\n" "Valid requests:"   "$VALID_LINES"
-    printf "  %-22s %s\n" "Skipped lines:"    "$((TOTAL_LINES - VALID_LINES))"
-    printf "  %-22s %s\n" "Unique IPs:"       "$unique_ips"
-    printf "  %-22s %s MB\n" "Data sent:"     "$mb"
-    printf "  %-22s %s\n" "First request:"    "$first"
-    printf "  %-22s %s\n" "Last request:"     "$last"
-}
-
-report_top_ips() {
-    section "TOP $TOP_N IP ADDRESSES"
-    get_ips | rank
-}
-
-report_top_paths() {
-    section "TOP $TOP_N REQUESTED PATHS"
-    get_paths | rank
-}
-
-report_methods() {
-    section "HTTP METHODS"
-    get_methods | rank
-}
-
-report_status() {
-    section "STATUS CODE CLASSES"
-    get_status | awk -v total="$VALID_LINES" '
-        {n[substr($1, 1, 1) "xx"]++}
-        END {for (k in n) printf "  %-6s %6d  (%.1f%%)\n", k, n[k], n[k] * 100 / total}' | sort
-
-    section "TOP $TOP_N STATUS CODES"
-    get_status | sort | uniq -c | sort -rn | head -n "$TOP_N" | awk '
-        BEGIN {
-            d[200]="OK"; d[301]="Moved Permanently"; d[302]="Found"; d[304]="Not Modified";
-            d[400]="Bad Request"; d[401]="Unauthorized"; d[403]="Forbidden"; d[404]="Not Found";
-            d[405]="Method Not Allowed"; d[429]="Too Many Requests";
-            d[500]="Internal Server Error"; d[502]="Bad Gateway"; d[503]="Service Unavailable"
-        }
-        {printf "  %6d  %s  %s\n", $1, $2, ($2 in d) ? d[$2] : ""}'
-}
-
-report_agents() {
-    section "TOP $TOP_N USER AGENTS"
-    if [ -z "$(get_agents | head -n 1)" ]; then
-        echo "  Not available (log is not in combined format)."
+    if [[ "$SINCE_LAST_RUN" -eq 1 ]]; then
+        SLICE_LOG=$(mktemp) || die "Could not create a temporary file."
+        tail -n +"$START_LINE" "$LOG_FILE" > "$SLICE_LOG"
+        source_file="$SLICE_LOG"
+        TOTAL_LINES=$(state_count_lines "$SLICE_LOG")
+        # Track the exact end line actually read so concurrent appends aren't skipped
+        PROCESSED_END_LINE=$((START_LINE + TOTAL_LINES - 1))
     else
-        get_agents | rank
+        TOTAL_LINES=$(wc -l < "$LOG_FILE")
+    fi
+
+    VALID_LOG=$(mktemp) || die "Could not create a temporary file."
+    awk -F'"' 'NF >= 3 { split($3, s, " "); if (s[1] ~ /^[0-9][0-9][0-9]$/) print }' \
+        "$source_file" > "$VALID_LOG"
+
+    VALID_LINES=$(wc -l < "$VALID_LOG")
+    if [[ "$VALID_LINES" -eq 0 && "$SINCE_LAST_RUN" -eq 0 ]]; then
+        die "No valid Nginx log entries found in $LOG_FILE."
     fi
 }
 
-report_hourly() {
-    section "REQUESTS PER HOUR"
-    # $4 looks like [01/Dec/2026:10:01:01 -> characters 14-15 are the hour
-    awk '{print substr($4, 14, 2)}' "$VALID_LOG" | sort | uniq -c | awk '
-        {h[NR] = $2; c[NR] = $1; if ($1 > max) max = $1}
-        END {
-            for (i = 1; i <= NR; i++) {
-                bar = ""
-                for (j = 0; j < int(c[i] * 30 / max); j++) bar = bar "#"
-                printf "  %s:00  %5d  %s\n", h[i], c[i], bar
-            }
-        }'
-}
+# Print a report function to stdout, and also to OUTPUT_FILE if -o was provided
+emit_report() {
+    local report_fn="$1"
+    shift
 
-report_security() {
-    section "SECURITY FINDINGS"
-
-    # 1. IPs generating many client errors (scanning / brute forcing)
-    echo "[1] IPs with >= $THRESHOLD client errors (4xx):"
-    local flagged
-    flagged=$(awk -F'"' '{split($3, s, " "); if (s[1] ~ /^4/) {split($1, a, " "); print a[1]}}' "$VALID_LOG" \
-        | sort | uniq -c | sort -rn \
-        | awk -v t="$THRESHOLD" '$1 >= t {printf "  [!] %-16s %d errors\n", $2, $1}')
-    [ -z "$flagged" ] && echo "  None." || echo "$flagged"
-
-    # 2. Requests containing known attack patterns
-    echo
-    echo "[2] Requests matching attack patterns (traversal, SQLi, XSS, admin probes):"
-    local hits
-    hits=$(grep -Ei "$ATTACK_PATTERN" "$VALID_LOG" | wc -l)
-    if [ "$hits" -eq 0 ]; then
-        echo "  None."
+    if [[ -n "$OUTPUT_FILE" ]]; then
+        if ! "$report_fn" "$@" | tee "$OUTPUT_FILE"; then
+            die "Could not write to $OUTPUT_FILE"
+        fi
+        echo
+        echo "Report saved to: $OUTPUT_FILE"
     else
-        echo "  $hits suspicious request(s). Top sources:"
-        grep -Ei "$ATTACK_PATTERN" "$VALID_LOG" | awk '{print $1}' | rank
+        "$report_fn" "$@"
     fi
-
-    # 3. Known scanner / attack tool user agents
-    echo
-    echo "[3] Known scanner tools in User-Agent:"
-    local tools
-    tools=$(awk -F'"' -v p="$SCANNER_PATTERN" 'tolower($6) ~ p {split($1, a, " "); print a[1] "  " $6}' "$VALID_LOG")
-    if [ -z "$tools" ]; then
-        echo "  None."
-    else
-        echo "$tools" | rank
-    fi
-}
-
-generate_report() {
-    echo "NGINX LOG ANALYSIS REPORT"
-    echo "File:      $LOG_FILE"
-    echo "Generated: $(date '+%Y-%m-%d %H:%M:%S')"
-    report_summary
-    report_top_ips
-    report_top_paths
-    report_methods
-    report_status
-    report_agents
-    report_hourly
-    report_security
 }
 
 # ---------- Main ----------
-if [ -n "$OUTPUT_FILE" ]; then
-    generate_report | tee "$OUTPUT_FILE" || die "Could not write to $OUTPUT_FILE"
-    echo
-    echo "Report saved to: $OUTPUT_FILE"
-else
-    generate_report
-fi
+main() {
+    parse_args "$@"
+    validate_inputs
+
+    if [[ "$SINCE_LAST_RUN" -eq 1 ]]; then
+        state_plan_incremental "$LOG_FILE" "$STATE_FILE"
+
+        if [[ "$NEW_LINE_COUNT" -eq 0 ]]; then
+            emit_report generate_empty_incremental_report \
+                "No new log entries to analyze (0 new lines)."
+            # Persist state if this was a first run or rotation to an empty file
+            if [[ "$SAVED_INODE" != "$CURRENT_INODE" || "$SAVED_LAST_LINE" != "$CURRENT_LINES" ]]; then
+                state_save "$STATE_FILE" "$CURRENT_INODE" "$CURRENT_LINES" "$LOG_FILE"
+            fi
+            return 0
+        fi
+    fi
+
+    prepare_valid_log
+
+    if [[ "$SINCE_LAST_RUN" -eq 1 && "$VALID_LINES" -eq 0 ]]; then
+        emit_report generate_empty_incremental_report \
+            "0 valid Nginx log entries found in new lines ($TOTAL_LINES skipped line(s))."
+        state_save "$STATE_FILE" "$CURRENT_INODE" "$PROCESSED_END_LINE" "$LOG_FILE"
+        return 0
+    fi
+
+    allowlist_load "$ALLOWLIST_FILE"
+    collect_flagged_ips
+
+    emit_report generate_report
+
+    if [[ "$SINCE_LAST_RUN" -eq 1 ]]; then
+        state_save "$STATE_FILE" "$CURRENT_INODE" "$PROCESSED_END_LINE" "$LOG_FILE"
+    fi
+}
+
+main "$@"

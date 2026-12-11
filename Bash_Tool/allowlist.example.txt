@@ -1,0 +1,17 @@
+# =============================================================================
+# Nginx Log Analyzer - Trusted IP Allowlist (Example)
+#
+# Copy this file to allowlist.txt (which is gitignored) and list one trusted
+# IP address per line. Blank lines and comments starting with '#' are ignored.
+# Inline comments after an IP are also supported.
+#
+# Any IP listed here is skipped before webhook alerts or block rules run.
+# =============================================================================
+
+# Local loopback interfaces
+127.0.0.1       # IPv4 localhost
+::1             # IPv6 localhost
+
+# Example: add your office VPN, bastion host, or uptime monitor below
+# 192.0.2.10    # Admin workstation
+# 198.51.100.5  # Uptime health checker
