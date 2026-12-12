@@ -1,0 +1,28 @@
+# Python and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Runtime state and alert cooldown history
+*.state
+.*.state
+.nginx_sentinel*
+*.alerts
+.*.alerts
+
+# Generated reports and remediation outputs
+report*.txt
+*.report
+blocklist*.conf
+*.bak
+
+# Local allowlists (keep allowlist.example.txt tracked)
+allowlist.txt
+
+# OS and editor artifacts
+.DS_Store
+*.tmp
+*.swp
+*~

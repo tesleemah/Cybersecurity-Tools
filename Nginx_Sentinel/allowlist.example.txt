@@ -1,0 +1,16 @@
+# =============================================================================
+# Nginx Sentinel - Trusted IP Allowlist (Example)
+#
+# Copy this file to allowlist.txt (gitignored) or point --allowlist to your
+# local copy. List one trusted IP address per line.
+# Blank lines and comments starting with '#' are ignored.
+# Any IP listed here is excluded from webhook alerts and remediation rules.
+# =============================================================================
+
+# Local loopback interfaces
+127.0.0.1       # IPv4 localhost
+::1             # IPv6 localhost
+
+# Add your admin workstation, office VPN, or uptime monitor below:
+# 192.0.2.10    # Admin workstation
+# 198.51.100.5  # Uptime monitor
