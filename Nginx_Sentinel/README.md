@@ -20,7 +20,7 @@
 7. [Built-In Safety Guardrails](#built-in-safety-guardrails)
 8. [Running Automated Tests](#running-automated-tests)
 9. [Troubleshooting & Common Questions](#troubleshooting--common-questions)
-10. [Dashboard Screenshots](#dashboard-screenshots)
+10. [Screenshots (Bash CLI & Streamlit GUI)](#screenshots-bash-cli--streamlit-gui)
 
 ---
 
@@ -354,8 +354,12 @@ Every `push` and `pull_request` automatically runs these checks in GitHub Action
 
 ---
 
-## Dashboard Screenshots
+## Screenshots (Bash CLI & Streamlit GUI)
 
+### Standalone Bash CLI
+![Nginx Sentinel Bash CLI](screenshots/cli_output.png)
+
+### Interactive Streamlit Dashboard
 | Overview Dashboard | Threat Triage & Remediation |
 |---|---|
 | ![Overview Dashboard](screenshots/overview.png) | ![Threat Triage & Remediation](screenshots/triage_remediate.png) |

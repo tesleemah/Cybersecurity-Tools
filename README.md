@@ -21,6 +21,10 @@ Web servers running **Nginx** generate thousands of lines of raw access logs eve
 - **Runs safely in production automation (`cron`):** tracks file inode + line offsets so scheduled runs only inspect *new* log entries (and automatically recover from `logrotate`), protects trusted IPs with an exact-match allowlist, prevents alert fatigue with per-IP webhook cooldowns, and generates duplicate-free **Nginx** or **UFW** block rules in **dry-run mode by default**.
 - **Gives you two ways to use it:** a **100% standalone Bash CLI** (zero Python needed on servers) and an **interactive dark-theme Streamlit GUI** for visual triage.
 
+### Standalone Bash CLI
+![Nginx Sentinel Bash CLI](Nginx_Sentinel/screenshots/cli_output.png)
+
+### Interactive Streamlit Dashboard
 | Overview Dashboard | Threat Triage & Remediation |
 |---|---|
 | ![Nginx Sentinel Overview](Nginx_Sentinel/screenshots/overview.png) | ![Nginx Sentinel Threat Triage & Remediation](Nginx_Sentinel/screenshots/triage_remediate.png) |
