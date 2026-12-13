@@ -1,0 +1,51 @@
+name: Nginx Sentinel CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax-check all Bash scripts
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          scripts=(Nginx_Sentinel/**/*.sh)
+          if [[ ${#scripts[@]} -eq 0 ]]; then
+            echo "No shell scripts found under Nginx_Sentinel/" >&2
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            echo "Checking syntax: $script"
+            bash -n "$script"
+          done
+
+      - name: Verify standalone Bash CLI smoke run
+        shell: bash
+        run: |
+          chmod +x Nginx_Sentinel/bin/nginx-sentinel.sh
+          ./Nginx_Sentinel/bin/nginx-sentinel.sh \
+            -f Nginx_Sentinel/tests/fixtures/sample_access.log \
+            --json | python3 -m json.tool > /dev/null
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r Nginx_Sentinel/requirements.txt
+
+      - name: Compile-check Python GUI files
+        run: python -m py_compile Nginx_Sentinel/gui/bridge.py Nginx_Sentinel/gui/app.py
+
+      - name: Run pytest test suite
+        run: pytest -v Nginx_Sentinel/tests/test_suite.py
